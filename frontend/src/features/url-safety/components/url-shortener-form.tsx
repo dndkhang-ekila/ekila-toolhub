@@ -52,16 +52,130 @@ export function UrlShortenerForm() {
     forcedSlug?: string,
   ) => {
     try {
-      const slug =
-        forcedSlug ||
-        customSlug.trim().toLowerCase().replace(/[^a-z0-9-_]/g, '') ||
-        generateSafeSlug();
-
       const origin =
         typeof window !== 'undefined'
           ? window.location.origin
           : 'https://toolhub.id.vn';
-      const shortUrl = `${origin}/${slug}`;
+
+      let slug =
+        forcedSlug ||
+        customSlug.trim().toLowerCase().replace(/[^a-z0-9-_]/g, '') ||
+        generateSafeSlug();
+
+      let shortUrl = `${origin}/${slug}`;
+      let recordId = `link_${Date.now()}`;
+      let createdAt = new Date().toISOString();
+      let expiresAt = new Date(
+        Date.now() + 30 * 24 * 60 * 60 * 1000,
+      ).toISOString();
+
+      const apiBase =
+        typeof process !== 'undefined' && process.env?.NEXT_PUBLIC_API_URL
+          ? process.env.NEXT_PUBLIC_API_URL
+          : 'http://localhost:4000/api/v1';
+
+      try {
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json',
+        };
+        if (typeof window !== 'undefined') {
+          const token = localStorage.getItem('toolhub_access_token');
+          if (token) headers['Authorization'] = `Bearer ${token}`;
+          const userStr = localStorage.getItem('toolhub_user');
+          if (userStr) {
+            try {
+              const u = JSON.parse(userStr);
+              if (u?.id) headers['x-user-id'] = u.id;
+            } catch {
+              void 0;
+            }
+          }
+        }
+
+        const res = await fetch(`${apiBase}/links`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            originalUrl: normalizedUrl,
+            customSlug: forcedSlug || customSlug.trim() || undefined,
+            forceNew: Boolean(forcedSlug),
+          }),
+        });
+
+        if (res.status === 422) {
+          const errData = (await res.json().catch(() => ({}))) as {
+            violationKind?: UrlViolationKind;
+            message?: string;
+            threatDetail?: string;
+          };
+          setRejection({
+            kind: errData.violationKind || 'INTERNAL_BLOCKLIST',
+            reason: errData.message || 'Liên kết bị từ chối do không an toàn.',
+            threatDetail: errData.threatDetail,
+          });
+          setIsChecking(false);
+          return;
+        }
+
+        if (res.status === 409) {
+          const errData = (await res.json().catch(() => ({}))) as {
+            message?: string;
+          };
+          setRejection({
+            kind: 'INVALID_FORMAT',
+            reason:
+              errData.message ||
+              'Đuôi liên kết tùy chỉnh (slug) này đã tồn tại. Vui lòng chọn đuôi khác.',
+          });
+          setIsChecking(false);
+          return;
+        }
+
+        if (res.ok) {
+          const data = (await res.json()) as {
+            link?: {
+              id?: string;
+              slug?: string;
+              shortUrl?: string;
+              originalUrl?: string;
+              createdAt?: string;
+              expiresAt?: string;
+              isGuest?: boolean;
+              clickCount?: number;
+            };
+            isDuplicate?: boolean;
+          };
+          const backendRecord = data.link || data;
+
+          if (data.isDuplicate && !forcedSlug) {
+            const dupRecord: ShortenedLinkRecord = {
+              id: backendRecord.id || recordId,
+              originalUrl: backendRecord.originalUrl || normalizedUrl,
+              slug: backendRecord.slug || slug,
+              shortUrl:
+                backendRecord.shortUrl || `${origin}/${backendRecord.slug}`,
+              qrCodeDataUrl: '',
+              createdAt: backendRecord.createdAt || createdAt,
+              expiresAt: backendRecord.expiresAt || expiresAt,
+              isGuest: Boolean(backendRecord.isGuest ?? true),
+              clickCount: backendRecord.clickCount || 0,
+            };
+            setDuplicatePrompt(dupRecord);
+            setIsChecking(false);
+            return;
+          }
+
+          if (backendRecord.slug) {
+            slug = backendRecord.slug;
+            shortUrl = backendRecord.shortUrl || `${origin}/${slug}`;
+          }
+          if (backendRecord.id) recordId = backendRecord.id;
+          if (backendRecord.createdAt) createdAt = backendRecord.createdAt;
+          if (backendRecord.expiresAt) expiresAt = backendRecord.expiresAt;
+        }
+      } catch {
+        void 0;
+      }
 
       const qrCodeDataUrl = await QRCode.toDataURL(shortUrl, {
         width: 320,
@@ -72,17 +186,14 @@ export function UrlShortenerForm() {
         },
       });
 
-      const now = new Date();
-      const expirationDate = new Date(now.getTime() + 30 * 24 * 60 * 60 * 1000);
-
       const record: ShortenedLinkRecord = {
-        id: `link_${Date.now()}`,
+        id: recordId,
         originalUrl: normalizedUrl,
         slug,
         shortUrl,
         qrCodeDataUrl,
-        createdAt: now.toISOString(),
-        expiresAt: expirationDate.toISOString(),
+        createdAt,
+        expiresAt,
         isGuest: true,
         clickCount: 0,
       };
