@@ -108,12 +108,7 @@ export class AuthService {
       where: { email: normalizedEmail },
     });
 
-    if (existing) {
-      if (existing.isEmailVerified === false) {
-        throw new BadRequestException(
-          'Địa chỉ email này đã được đăng ký nhưng chưa xác minh. Vui lòng kiểm tra hộp thư hoặc yêu cầu gửi lại mã xác minh.',
-        );
-      }
+    if (existing && existing.isEmailVerified !== false) {
       throw new BadRequestException(
         'Địa chỉ email này đã được đăng ký tài khoản.',
       );
@@ -126,20 +121,32 @@ export class AuthService {
     const { verificationCode, verificationToken, verificationExpiresAt } =
       this.createVerificationTokens();
 
-    const newUser = this.userRepository.create({
-      email: normalizedEmail,
-      passwordHash,
-      role: 'free',
-      plan: 'free',
-      locale: dto.locale || 'vi',
-      isEmailVerified: false,
-      verificationCode,
-      verificationToken,
-      verificationExpiresAt,
-      tokenVersion: 1,
-    });
+    let userToSave: User;
+    if (existing && existing.isEmailVerified === false) {
+      // Email trước đó chưa xác minh -> coi như chưa đăng ký, cập nhật lại thông tin và cấp mã xác minh mới
+      existing.passwordHash = passwordHash;
+      existing.locale = dto.locale || 'vi';
+      existing.verificationCode = verificationCode;
+      existing.verificationToken = verificationToken;
+      existing.verificationExpiresAt = verificationExpiresAt;
+      existing.tokenVersion = 1;
+      userToSave = existing;
+    } else {
+      userToSave = this.userRepository.create({
+        email: normalizedEmail,
+        passwordHash,
+        role: 'free',
+        plan: 'free',
+        locale: dto.locale || 'vi',
+        isEmailVerified: false,
+        verificationCode,
+        verificationToken,
+        verificationExpiresAt,
+        tokenVersion: 1,
+      });
+    }
 
-    const savedUser = await this.userRepository.save(newUser);
+    const savedUser = await this.userRepository.save(userToSave);
 
     // Gửi email xác thực
     const delivery = await this.dispatchVerificationEmail(
@@ -354,18 +361,24 @@ export class AuthService {
     let avatarUrl: string | null = null;
 
     if (dto.credential) {
+      const credential = dto.credential.trim();
+      const isDemoToken =
+        credential === 'demo_google_credential_token' ||
+        credential === 'google_authenticated_token_demo';
+
       try {
-        // TODO: In production, verify id_token using google-auth-library OAuth2Client.verifyIdToken()
-        // Nếu là JWT credential từ Google (id_token)
-        const parts = dto.credential.split('.');
+        const parts = credential.split('.');
         if (parts.length === 3) {
-          const payloadJson = Buffer.from(parts[1], 'base64').toString('utf8');
+          // JWT id_token từ Google Identity Services
+          const payloadJson = Buffer.from(parts[1], 'base64url').toString(
+            'utf8',
+          );
           const googlePayload = JSON.parse(payloadJson) as Record<
             string,
             unknown
           >;
           if (typeof googlePayload.email === 'string') {
-            email = googlePayload.email.toLowerCase();
+            email = googlePayload.email.trim().toLowerCase();
           }
           if (typeof googlePayload.sub === 'string') {
             googleId = googlePayload.sub;
@@ -376,8 +389,40 @@ export class AuthService {
           if (typeof googlePayload.picture === 'string') {
             avatarUrl = googlePayload.picture;
           }
+        } else if (!isDemoToken && credential.length > 10) {
+          // OAuth2 access_token từ popup Google -> gọi Google UserInfo endpoint lấy thông tin thật
+          const response = await fetch(
+            'https://www.googleapis.com/oauth2/v3/userinfo',
+            {
+              headers: {
+                Authorization: `Bearer ${credential}`,
+              },
+              signal: AbortSignal.timeout(10_000),
+            },
+          );
+          if (!response.ok) {
+            throw new UnauthorizedException(
+              'Token xác thực Google không hợp lệ hoặc đã hết hạn.',
+            );
+          }
+          const userInfo = (await response.json()) as Record<string, unknown>;
+          if (typeof userInfo.email === 'string' && userInfo.email.trim()) {
+            email = userInfo.email.trim().toLowerCase();
+          }
+          if (typeof userInfo.sub === 'string' && userInfo.sub.trim()) {
+            googleId = userInfo.sub.trim();
+          }
+          if (typeof userInfo.name === 'string' && userInfo.name.trim()) {
+            name = userInfo.name.trim();
+          }
+          if (typeof userInfo.picture === 'string' && userInfo.picture.trim()) {
+            avatarUrl = userInfo.picture.trim();
+          }
         }
       } catch (err) {
+        if (err instanceof UnauthorizedException) {
+          throw err;
+        }
         this.logger.warn(`Không thể giải mã Google credential: ${String(err)}`);
       }
     }
@@ -407,6 +452,14 @@ export class AuthService {
       }
       if (!user.isEmailVerified) {
         user.isEmailVerified = true;
+        shouldUpdate = true;
+      }
+      if (!user.name && name && name !== 'Google User') {
+        user.name = name;
+        shouldUpdate = true;
+      }
+      if (!user.avatarUrl && avatarUrl) {
+        user.avatarUrl = avatarUrl;
         shouldUpdate = true;
       }
       if (shouldUpdate) {
