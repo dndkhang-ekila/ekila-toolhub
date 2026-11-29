@@ -1,10 +1,14 @@
 'use client';
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { GoogleIcon, SpinnerIcon, AlertCircleIcon } from '../ui/Icons';
 import { authApi } from '@/lib/api';
+import { useAuth } from '@/context/AuthContext';
 import { AuthResponse } from '@/types/auth';
 import { Button } from '../ui/Button';
+
+const GOOGLE_AUTH_CHANNEL = 'toolhub_google_auth';
+const GOOGLE_AUTH_STORAGE_EVENT = 'toolhub_google_auth_event';
 
 interface GoogleSignInButtonProps {
   onSuccess?: (res: AuthResponse) => void;
@@ -19,27 +23,94 @@ export function GoogleSignInButton({
   mode = 'login',
   disabled = false,
 }: GoogleSignInButtonProps) {
+  const { setUser } = useAuth();
   const [loading, setLoading] = useState(false);
   const [showConfigModal, setShowConfigModal] = useState(false);
+  const popupRef = useRef<Window | null>(null);
+  const handledRef = useRef(false);
 
-  // Lắng nghe postMessage từ popup callback
+  const handleGooglePayload = useCallback(
+    (payload: { type?: string; res?: AuthResponse; error?: string } | null) => {
+      if (!payload || handledRef.current) return;
+
+      if (payload.type === 'TOOLHUB_GOOGLE_AUTH_SUCCESS') {
+        handledRef.current = true;
+        setLoading(false);
+        try {
+          if (popupRef.current && !popupRef.current.closed) {
+            popupRef.current.close();
+          }
+        } catch {
+          // Ignore cross-origin close restrictions
+        }
+        popupRef.current = null;
+
+        if (payload.res) {
+          if (payload.res.user) {
+            setUser(payload.res.user);
+          }
+          onSuccess?.(payload.res);
+        }
+      } else if (payload.type === 'TOOLHUB_GOOGLE_AUTH_ERROR') {
+        handledRef.current = true;
+        setLoading(false);
+        popupRef.current = null;
+        onError?.(payload.error || 'Đăng nhập Google thất bại');
+      }
+    },
+    [onError, onSuccess, setUser]
+  );
+
+  // Lắng nghe kết quả từ popup qua cả postMessage, BroadcastChannel và storage (tránh bị COOP cắt window.opener)
   useEffect(() => {
     const handleMessage = (event: MessageEvent) => {
       if (event.origin !== window.location.origin) return;
-      if (event.data?.type === 'TOOLHUB_GOOGLE_AUTH_SUCCESS') {
-        setLoading(false);
-        if (event.data.res) {
-          onSuccess?.(event.data.res);
-        }
-      } else if (event.data?.type === 'TOOLHUB_GOOGLE_AUTH_ERROR') {
-        setLoading(false);
-        onError?.(event.data.error || 'Đăng nhập Google thất bại');
+      handleGooglePayload(event.data as { type?: string; res?: AuthResponse; error?: string });
+    };
+
+    const handleStorage = (event: StorageEvent) => {
+      if (event.key !== GOOGLE_AUTH_STORAGE_EVENT || !event.newValue) return;
+      try {
+        const parsed = JSON.parse(event.newValue) as {
+          type?: string;
+          res?: AuthResponse;
+          error?: string;
+        };
+        handleGooglePayload(parsed);
+      } catch {
+        // Ignore invalid JSON
       }
     };
 
+    let channel: BroadcastChannel | null = null;
+    if (typeof BroadcastChannel !== 'undefined') {
+      channel = new BroadcastChannel(GOOGLE_AUTH_CHANNEL);
+      channel.onmessage = (event: MessageEvent) => {
+        handleGooglePayload(event.data as { type?: string; res?: AuthResponse; error?: string });
+      };
+    }
+
     window.addEventListener('message', handleMessage);
-    return () => window.removeEventListener('message', handleMessage);
-  }, [onSuccess, onError]);
+    window.addEventListener('storage', handleStorage);
+
+    return () => {
+      window.removeEventListener('message', handleMessage);
+      window.removeEventListener('storage', handleStorage);
+      channel?.close();
+    };
+  }, [handleGooglePayload]);
+
+  // Mở khóa nút nếu người dùng tự đóng popup Google mà không đăng nhập
+  useEffect(() => {
+    if (!loading) return;
+    const timer = setInterval(() => {
+      if (popupRef.current && popupRef.current.closed) {
+        popupRef.current = null;
+        setLoading(false);
+      }
+    }, 500);
+    return () => clearInterval(timer);
+  }, [loading]);
 
   // Hàm mở cửa sổ Popup căn giữa màn hình (chuẩn Google OAuth popup)
   const openCenteredPopup = (url: string) => {
@@ -56,6 +127,7 @@ export function GoogleSignInButton({
   };
 
   const startGoogleOAuth = (clientId: string) => {
+    handledRef.current = false;
     const redirectUri = `${window.location.origin}/google-callback`;
     const scope = encodeURIComponent('openid email profile');
     // prompt=select_account buộc Google hiển thị màn hình 'Chọn tài khoản' (Account Chooser)
@@ -65,7 +137,13 @@ export function GoogleSignInButton({
       redirectUri
     )}&response_type=token&scope=${scope}&prompt=select_account`;
 
-    openCenteredPopup(oauthUrl);
+    const popup = openCenteredPopup(oauthUrl);
+    if (!popup) {
+      // Nếu trình duyệt chặn popup, chuyển hướng trực tiếp trên tab hiện tại
+      window.location.href = oauthUrl;
+      return;
+    }
+    popupRef.current = popup;
   };
 
   const handleGoogleAuth = async () => {
@@ -89,6 +167,9 @@ export function GoogleSignInButton({
     setLoading(true);
     try {
       const res = await authApi.loginWithGoogle('demo_google_credential_token');
+      if (res.user) {
+        setUser(res.user);
+      }
       onSuccess?.(res);
     } catch (err: unknown) {
       const msg =

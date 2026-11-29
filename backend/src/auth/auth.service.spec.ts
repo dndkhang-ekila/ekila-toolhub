@@ -73,10 +73,72 @@ describe('AuthService', () => {
       });
 
       expect(result.success).toBe(true);
+      expect(result.emailSent).toBe(true);
+      expect(result.deliveryMode).toBe('smtp');
       expect(result.requiresEmailVerification).toBe(true);
       expect(result.verificationEmail).toBe('test@example.com');
       expect(mockUserRepository.save).toHaveBeenCalled();
       expect(mockMailerService.sendVerificationEmail).toHaveBeenCalled();
+    });
+
+    it('trả về emailSent = false khi backend chưa cấu hình SMTP thật (chế độ ethereal)', async () => {
+      mockUserRepository.findOne.mockResolvedValue(null);
+      mockUserRepository.create.mockImplementation((dto: any) => ({
+        ...dto,
+        id: 'usr-456',
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      }));
+      mockUserRepository.save.mockImplementation((user: any) =>
+        Promise.resolve(user),
+      );
+      mockMailerService.sendVerificationEmailWithResult = jest
+        .fn()
+        .mockResolvedValue({
+          sent: true,
+          mode: 'ethereal',
+          previewUrl: 'https://ethereal.email/message/mock',
+        });
+
+      const result = await service.register({
+        email: 'user@gmail.com',
+        password: 'Password123@',
+      });
+
+      expect(result.success).toBe(true);
+      expect(result.emailSent).toBe(false);
+      expect(result.deliveryMode).toBe('ethereal');
+      expect(result.message).toContain('chưa cấu hình SMTP');
+    });
+
+    it('trả về emailSent = false và thông báo lỗi khi gửi SMTP thất bại', async () => {
+      mockUserRepository.findOne.mockResolvedValue(null);
+      mockUserRepository.create.mockImplementation((dto: any) => ({
+        ...dto,
+        id: 'usr-789',
+        createdAt: new Date(),
+        updatedAt: new Date(),
+      }));
+      mockUserRepository.save.mockImplementation((user: any) =>
+        Promise.resolve(user),
+      );
+      mockMailerService.sendVerificationEmailWithResult = jest
+        .fn()
+        .mockResolvedValue({
+          sent: false,
+          mode: 'failed',
+          error: '535 Invalid login',
+        });
+
+      const result = await service.register({
+        email: 'user@gmail.com',
+        password: 'Password123@',
+      });
+
+      expect(result.success).toBe(true);
+      expect(result.emailSent).toBe(false);
+      expect(result.deliveryMode).toBe('failed');
+      expect(result.emailError).toBe('535 Invalid login');
     });
 
     it('báo lỗi BadRequestException khi email đã tồn tại', async () => {
@@ -91,6 +153,65 @@ describe('AuthService', () => {
           password: 'Password123@',
         }),
       ).rejects.toThrow(BadRequestException);
+    });
+
+    it('cho phép đăng ký lại như tài khoản mới và gửi mã mới khi email tồn tại nhưng chưa xác minh', async () => {
+      const existingUnverified = {
+        id: 'usr-unverified',
+        email: 'unverified@example.com',
+        passwordHash: 'old_hash',
+        isEmailVerified: false,
+        verificationCode: '000000',
+        verificationToken: 'old_token',
+        verificationExpiresAt: new Date(Date.now() - 1000),
+        locale: 'vi',
+        tokenVersion: 1,
+      };
+      mockUserRepository.findOne.mockResolvedValue(existingUnverified);
+      mockUserRepository.save.mockImplementation((user: any) =>
+        Promise.resolve(user),
+      );
+
+      const result = await service.register({
+        email: 'unverified@example.com',
+        password: 'NewPassword123@',
+      });
+
+      expect(result.success).toBe(true);
+      expect(result.requiresEmailVerification).toBe(true);
+      expect(result.verificationEmail).toBe('unverified@example.com');
+      expect(existingUnverified.passwordHash).not.toBe('old_hash');
+      expect(existingUnverified.verificationToken).not.toBe('old_token');
+      expect(mockUserRepository.create).not.toHaveBeenCalled();
+      expect(mockUserRepository.save).toHaveBeenCalledWith(existingUnverified);
+      expect(mockMailerService.sendVerificationEmail).toHaveBeenCalled();
+    });
+  });
+
+  describe('resendVerification', () => {
+    it('trả về emailSent = false và success = false khi chưa cấu hình SMTP', async () => {
+      mockUserRepository.findOne.mockResolvedValue({
+        id: 'usr-123',
+        email: 'test@gmail.com',
+        isEmailVerified: false,
+      });
+      mockUserRepository.save.mockImplementation((user: any) =>
+        Promise.resolve(user),
+      );
+      mockMailerService.sendVerificationEmailWithResult = jest
+        .fn()
+        .mockResolvedValue({
+          sent: true,
+          mode: 'console',
+        });
+
+      const result = await service.resendVerification({
+        email: 'test@gmail.com',
+      });
+
+      expect(result.success).toBe(false);
+      expect(result.emailSent).toBe(false);
+      expect(result.deliveryMode).toBe('console');
     });
   });
 
@@ -219,6 +340,51 @@ describe('AuthService', () => {
       expect(result.success).toBe(true);
       expect(result.tokens?.accessToken).toBe('test_jwt_access_token');
       expect(mockUserRepository.save).toHaveBeenCalled();
+    });
+
+    it('lấy email, tên và avatar thật từ Google UserInfo khi truyền access_token', async () => {
+      const fetchSpy = jest.spyOn(global, 'fetch').mockResolvedValueOnce({
+        ok: true,
+        json: jest.fn().mockResolvedValue({
+          sub: 'google-sub-999',
+          email: 'RealUser@Gmail.com',
+          name: 'Quang Anh',
+          picture: 'https://lh3.googleusercontent.com/avatar.png',
+        }),
+      } as unknown as Response);
+
+      mockUserRepository.findOne.mockResolvedValue(null);
+      mockUserRepository.create.mockImplementation((dto: any) => ({
+        ...dto,
+        id: 'usr-google-real',
+        createdAt: new Date(),
+      }));
+      mockUserRepository.save.mockImplementation((user: any) =>
+        Promise.resolve(user),
+      );
+
+      try {
+        const result = await service.googleAuth({
+          credential: 'ya29.real_google_access_token_value',
+        });
+
+        expect(fetchSpy).toHaveBeenCalledWith(
+          'https://www.googleapis.com/oauth2/v3/userinfo',
+          expect.objectContaining({
+            headers: {
+              Authorization: 'Bearer ya29.real_google_access_token_value',
+            },
+          }),
+        );
+        expect(result.success).toBe(true);
+        expect(result.user.email).toBe('realuser@gmail.com');
+        expect(result.user.name).toBe('Quang Anh');
+        expect(result.user.avatarUrl).toBe(
+          'https://lh3.googleusercontent.com/avatar.png',
+        );
+      } finally {
+        fetchSpy.mockRestore();
+      }
     });
   });
 });

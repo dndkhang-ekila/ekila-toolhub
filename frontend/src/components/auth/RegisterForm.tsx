@@ -71,17 +71,23 @@ export function RegisterForm() {
       return;
     }
 
+    const normalizedEmail = email.trim().toLowerCase();
     setIsSubmitting(true);
     try {
-      await register({
-        email,
+      const res = await register({
+        email: normalizedEmail,
         password,
         locale: 'vi',
       });
 
       // Theo SRS FR-ACC-01: Đăng ký có xác minh email
-      // Sau khi tạo tài khoản thành công, điều hướng đến màn hình xác minh email
-      router.push(`/verify-email?email=${encodeURIComponent(email.trim().toLowerCase())}`);
+      // Sau khi tạo tài khoản thành công, điều hướng đến màn hình xác minh email kèm trạng thái gửi mail
+      const targetEmail = res.verificationEmail || normalizedEmail;
+      const params = new URLSearchParams({ email: targetEmail });
+      if (res.emailSent === false) {
+        params.set('mailStatus', res.deliveryMode || 'failed');
+      }
+      router.push(`/verify-email?${params.toString()}`);
     } catch (err: unknown) {
       const message =
         err instanceof Error
