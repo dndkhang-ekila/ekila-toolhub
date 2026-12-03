@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   ConflictException,
   ForbiddenException,
   NotFoundException,
@@ -154,6 +155,66 @@ describe('LinksService', () => {
         customSlug: 'my-custom-slug',
       }),
     ).rejects.toThrow(ConflictException);
+  });
+
+  it('rejects custom slugs shorter than 3 or longer than 32 characters', async () => {
+    await expect(
+      service.createShortLink({
+        originalUrl: 'https://example.com/short',
+        customSlug: 'ab',
+      }),
+    ).rejects.toThrow(BadRequestException);
+
+    await expect(
+      service.createShortLink({
+        originalUrl: 'https://example.com/long',
+        customSlug: 'a'.repeat(33),
+      }),
+    ).rejects.toThrow(BadRequestException);
+  });
+
+  it('rejects reserved system slugs and forbidden keywords', async () => {
+    const forbiddenSlugs = [
+      'admin',
+      'ADMIN',
+      'login',
+      'api',
+      'free-scam-2026',
+      'phishing-bank',
+    ];
+
+    for (const slug of forbiddenSlugs) {
+      await expect(
+        service.createShortLink({
+          originalUrl: 'https://example.com/forbidden',
+          customSlug: slug,
+        }),
+      ).rejects.toThrow(BadRequestException);
+
+      const check = await service.checkCustomSlugAvailability(slug);
+      expect(check.available).toBe(false);
+      expect(check.reasonCode).toBe('FORBIDDEN_WORD');
+    }
+  });
+
+  it('checkCustomSlugAvailability reports VALID, ALREADY_EXISTS, and INVALID_FORMAT', async () => {
+    const validCheck = await service.checkCustomSlugAvailability('Promo-2026');
+    expect(validCheck.available).toBe(true);
+    expect(validCheck.slug).toBe('promo-2026');
+    expect(validCheck.reasonCode).toBe('VALID');
+
+    await service.createShortLink({
+      originalUrl: 'https://example.com/promo',
+      customSlug: 'promo-2026',
+    });
+
+    const dupCheck = await service.checkCustomSlugAvailability('promo-2026');
+    expect(dupCheck.available).toBe(false);
+    expect(dupCheck.reasonCode).toBe('ALREADY_EXISTS');
+
+    const badFormat = await service.checkCustomSlugAvailability('x!');
+    expect(badFormat.available).toBe(false);
+    expect(badFormat.reasonCode).toBe('INVALID_FORMAT');
   });
 
   it('throws NotFoundException when redirecting non-existent slug', async () => {
