@@ -49,3 +49,14 @@ export interface ResolveLinkResult {
   status: ResolveLinkStatus;
   originalUrl?: string;
 }
+
+export type SlugCheckReason =
+  'VALID' | 'INVALID_FORMAT' | 'FORBIDDEN_WORD' | 'ALREADY_EXISTS';
+
+export interface SlugCheckResult {
+  slug: string;
+  available: boolean;
+  reasonCode: SlugCheckReason;
+  message: string;
+  matchedEntry?: string;
+}
