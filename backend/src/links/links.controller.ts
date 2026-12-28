@@ -25,6 +25,7 @@ import {
   LinkRecord,
   ResolveLinkResult,
   SafetyCheckResult,
+  SlugCheckResult,
 } from './links.types';
 import { LinksService } from './services/links.service';
 import { UrlSafetyService } from './services/url-safety.service';
@@ -139,6 +140,13 @@ export class LinksController {
   ): Promise<LinkRecord> {
     const userId = headerUserId || 'usr_demo_123';
     return this.linksService.updateLink(userId, id, dto);
+  }
+
+  @Get('check-slug/:slug')
+  async checkSlugAvailability(
+    @Param('slug') slug: string,
+  ): Promise<SlugCheckResult> {
+    return this.linksService.checkCustomSlugAvailability(slug);
   }
 
   @Get(':slug')

@@ -1,4 +1,5 @@
 import {
+  BadRequestException,
   ConflictException,
   ForbiddenException,
   Injectable,
@@ -7,6 +8,10 @@ import {
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import * as crypto from 'crypto';
+import {
+  CUSTOM_SLUG_REGEX,
+  findForbiddenSlugMatch,
+} from '../constants/slug.constants';
 import { CreateShortLinkDto } from '../dto/create-short-link.dto';
 import { UpdateShortLinkDto } from '../dto/update-short-link.dto';
 import { LinksRepository } from '../links.repository';
@@ -14,6 +19,7 @@ import {
   CreateLinkResult,
   LinkRecord,
   ResolveLinkResult,
+  SlugCheckResult,
 } from '../links.types';
 import { hashIpWithDailySalt } from '../utils/links.utils';
 import { UrlSafetyService } from './url-safety.service';
@@ -142,6 +148,50 @@ export class LinksService {
     return { success: true, message: 'Đã xoá liên kết thành công.' };
   }
 
+  async checkCustomSlugAvailability(rawSlug: string): Promise<SlugCheckResult> {
+    const normalized = (rawSlug || '').trim().toLowerCase();
+
+    if (!CUSTOM_SLUG_REGEX.test(normalized)) {
+      return {
+        slug: normalized,
+        available: false,
+        reasonCode: 'INVALID_FORMAT',
+        message:
+          'Slug tùy chỉnh phải dài 3–32 ký tự và chỉ gồm chữ cái, số, dấu gạch ngang (-) hoặc gạch dưới (_).',
+      };
+    }
+
+    const forbiddenMatch = findForbiddenSlugMatch(normalized);
+    if (forbiddenMatch) {
+      return {
+        slug: normalized,
+        available: false,
+        reasonCode: 'FORBIDDEN_WORD',
+        message:
+          'Slug này thuộc từ khóa hệ thống hoặc danh sách từ cấm. Vui lòng chọn slug khác.',
+        matchedEntry: forbiddenMatch,
+      };
+    }
+
+    const existingWithSlug = await this.linksRepository.findBySlug(normalized);
+    if (existingWithSlug) {
+      return {
+        slug: normalized,
+        available: false,
+        reasonCode: 'ALREADY_EXISTS',
+        message:
+          'Đuôi liên kết tùy chỉnh (slug) này đã tồn tại. Vui lòng chọn đuôi khác.',
+      };
+    }
+
+    return {
+      slug: normalized,
+      available: true,
+      reasonCode: 'VALID',
+      message: 'Slug hợp lệ và có thể sử dụng.',
+    };
+  }
+
   async createShortLink(
     dto: CreateShortLinkDto,
     userId?: string,
@@ -179,15 +229,19 @@ export class LinksService {
 
     let slug = '';
     if (dto.customSlug) {
-      const normalizedCustom = dto.customSlug.trim().toLowerCase();
-      const existingWithSlug =
-        await this.linksRepository.findBySlug(normalizedCustom);
-      if (existingWithSlug) {
-        throw new ConflictException(
-          'Đuôi liên kết tùy chỉnh (slug) này đã tồn tại. Vui lòng chọn đuôi khác.',
-        );
+      const slugCheck = await this.checkCustomSlugAvailability(dto.customSlug);
+      if (!slugCheck.available) {
+        if (slugCheck.reasonCode === 'ALREADY_EXISTS') {
+          throw new ConflictException(slugCheck.message);
+        }
+        throw new BadRequestException({
+          statusCode: 400,
+          message: slugCheck.message,
+          reasonCode: slugCheck.reasonCode,
+          matchedEntry: slugCheck.matchedEntry,
+        });
       }
-      slug = normalizedCustom;
+      slug = slugCheck.slug;
     } else {
       let attempts = 0;
       while (attempts < 10) {

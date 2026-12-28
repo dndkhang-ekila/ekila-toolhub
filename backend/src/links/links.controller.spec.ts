@@ -22,6 +22,7 @@ describe('LinksController', () => {
             resolveRedirect: jest.fn(),
             getLinkDetails: jest.fn(),
             deleteLink: jest.fn(),
+            checkCustomSlugAvailability: jest.fn(),
           },
         },
         {
@@ -107,5 +108,23 @@ describe('LinksController', () => {
       HttpStatus.FOUND,
       'https://example.com/dest',
     );
+  });
+
+  it('should call checkCustomSlugAvailability on check-slug endpoint', async () => {
+    const mockSlugResult = {
+      slug: 'promo-2026',
+      available: true,
+      reasonCode: 'VALID' as const,
+      message: 'Slug hợp lệ và có thể sử dụng.',
+    };
+    const checkSlugSpy = jest.spyOn(
+      linksService,
+      'checkCustomSlugAvailability',
+    );
+    checkSlugSpy.mockResolvedValue(mockSlugResult);
+
+    const res = await controller.checkSlugAvailability('promo-2026');
+    expect(res).toEqual(mockSlugResult);
+    expect(checkSlugSpy).toHaveBeenCalledWith('promo-2026');
   });
 });

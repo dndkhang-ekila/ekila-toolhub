@@ -1,17 +1,98 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import QRCode from 'qrcode';
 import { CopyIcon, CheckCircleIcon, SparklesIcon, AlertCircleIcon, LinkIcon } from '@/components/ui/Icons';
+import {
+  checkSlugAvailabilityApi,
+  CUSTOM_SLUG_MAX_LENGTH,
+  sanitizeSlugInput,
+  validateCustomSlug,
+} from '@/lib/custom-slug';
+
+type SlugStatus =
+  | { state: 'idle' }
+  | { state: 'checking' }
+  | { state: 'available'; message: string }
+  | { state: 'unavailable'; message: string };
 
 export function UrlShortenerTool() {
   const [longUrl, setLongUrl] = useState<string>('');
   const [customSlug, setCustomSlug] = useState<string>('');
+  const [remoteCheck, setRemoteCheck] = useState<{
+    slug: string;
+    status: SlugStatus;
+  } | null>(null);
   const [shortUrl, setShortUrl] = useState<string>('');
   const [qrCodeUrl, setQrCodeUrl] = useState<string>('');
   const [copied, setCopied] = useState<boolean>(false);
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string>('');
+
+  const trimmedCustomSlug = customSlug.trim();
+  const localSlugValidation = trimmedCustomSlug
+    ? validateCustomSlug(trimmedCustomSlug)
+    : null;
+
+  let slugStatus: SlugStatus = { state: 'idle' };
+  if (trimmedCustomSlug && localSlugValidation) {
+    if (!localSlugValidation.valid) {
+      slugStatus = {
+        state: 'unavailable',
+        message: localSlugValidation.message,
+      };
+    } else if (
+      remoteCheck &&
+      remoteCheck.slug === localSlugValidation.normalizedSlug
+    ) {
+      slugStatus = remoteCheck.status;
+    } else {
+      slugStatus = { state: 'checking' };
+    }
+  }
+
+  useEffect(() => {
+    if (!trimmedCustomSlug) {
+      return;
+    }
+
+    const effectValidation = validateCustomSlug(trimmedCustomSlug);
+    if (!effectValidation.valid) {
+      return;
+    }
+
+    const targetSlug = effectValidation.normalizedSlug;
+    const fallbackMessage = effectValidation.message;
+    const controller = new AbortController();
+
+    const timer = setTimeout(async () => {
+      try {
+        const res = await checkSlugAvailabilityApi(
+          targetSlug,
+          controller.signal,
+        );
+        setRemoteCheck({
+          slug: targetSlug,
+          status: res.available
+            ? { state: 'available', message: res.message }
+            : { state: 'unavailable', message: res.message },
+        });
+      } catch (err: unknown) {
+        if (err instanceof Error && err.name === 'AbortError') {
+          return;
+        }
+        setRemoteCheck({
+          slug: targetSlug,
+          status: { state: 'available', message: fallbackMessage },
+        });
+      }
+    }, 350);
+
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [trimmedCustomSlug]);
 
   const generateSlug = (): string => {
     const chars = 'abcdefghjkmnpqrstuvwxyz23456789';
@@ -48,12 +129,99 @@ export function UrlShortenerTool() {
       return;
     }
 
+    const trimmedSlug = customSlug.trim();
+    if (trimmedSlug) {
+      const slugCheck = validateCustomSlug(trimmedSlug);
+      if (!slugCheck.valid) {
+        setError(slugCheck.message);
+        return;
+      }
+      if (slugStatus.state === 'unavailable') {
+        setError(slugStatus.message);
+        return;
+      }
+    }
+
     setLoading(true);
 
     try {
-      const slug = customSlug.trim() || generateSlug();
       const origin = typeof window !== 'undefined' ? window.location.origin : 'https://toolhub.id.vn';
-      const createdShortUrl = `${origin}/${slug}`;
+      let finalSlug = trimmedSlug || generateSlug();
+      let createdShortUrl = `${origin}/${finalSlug}`;
+
+      const apiBase =
+        (typeof process !== 'undefined' && process.env?.NEXT_PUBLIC_API_URL) ||
+        'http://localhost:4000/api/v1';
+
+      try {
+        const headers: Record<string, string> = {
+          'Content-Type': 'application/json',
+        };
+        if (typeof window !== 'undefined') {
+          const token = localStorage.getItem('toolhub_access_token');
+          if (token) headers['Authorization'] = `Bearer ${token}`;
+          const userStr = localStorage.getItem('toolhub_user');
+          if (userStr) {
+            try {
+              const user = JSON.parse(userStr);
+              if (user?.id) headers['x-user-id'] = user.id;
+            } catch {
+              void 0;
+            }
+          }
+        }
+
+        const res = await fetch(`${apiBase}/links`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            originalUrl: trimmed,
+            customSlug: trimmedSlug || undefined,
+            forceNew: true,
+          }),
+        });
+
+        if (!res.ok) {
+          const errData = (await res.json().catch(() => ({}))) as {
+            message?: string | string[];
+          };
+          const errMsg = Array.isArray(errData.message)
+            ? errData.message[0]
+            : errData.message;
+          if (res.status === 409) {
+            setRemoteCheck({
+              slug: trimmedSlug,
+              status: {
+                state: 'unavailable',
+                message:
+                  errMsg ||
+                  'Đuôi liên kết tùy chỉnh (slug) này đã tồn tại. Vui lòng chọn đuôi khác.',
+              },
+            });
+          }
+          setError(
+            errMsg ||
+              'Không thể tạo liên kết rút gọn. Vui lòng kiểm tra lại thông tin.',
+          );
+          return;
+        }
+
+        const data = (await res.json()) as {
+          link?: { slug?: string; shortUrl?: string };
+        };
+        if (data.link?.slug) {
+          finalSlug = data.link.slug;
+          createdShortUrl = data.link.shortUrl || `${origin}/${finalSlug}`;
+        }
+      } catch (networkErr: unknown) {
+        if (
+          networkErr instanceof Error &&
+          networkErr.message !== 'Failed to fetch' &&
+          !networkErr.message.includes('NetworkError')
+        ) {
+          throw networkErr;
+        }
+      }
 
       const qr = await QRCode.toDataURL(createdShortUrl, { width: 300, margin: 2 });
       setShortUrl(createdShortUrl);
@@ -95,7 +263,11 @@ export function UrlShortenerTool() {
             </div>
             <button
               type="submit"
-              disabled={loading}
+              disabled={
+                loading ||
+                slugStatus.state === 'checking' ||
+                slugStatus.state === 'unavailable'
+              }
               className="flex items-center justify-center gap-2 rounded-xl bg-primary px-6 py-2.5 text-xs font-semibold text-primary-foreground shadow-sm transition-all hover:opacity-95 disabled:opacity-50"
             >
               {loading ? (
@@ -110,21 +282,48 @@ export function UrlShortenerTool() {
           </div>
         </div>
 
-        <div className="rounded-xl border border-border/80 bg-muted/40 p-4">
-          <label htmlFor="custom-slug" className="text-xs font-medium text-foreground">
-            Tùy biến đuôi liên kết (Tùy chọn)
-          </label>
-          <div className="mt-1 flex items-center gap-2">
+        <div className="rounded-xl border border-border/80 bg-muted/40 p-4 space-y-2">
+          <div className="flex items-center justify-between">
+            <label htmlFor="custom-slug" className="text-xs font-medium text-foreground">
+              Tùy biến đuôi liên kết (Tùy chọn, 3–32 ký tự)
+            </label>
+            <span className="text-[11px] font-mono text-muted-foreground">
+              {customSlug.length}/{CUSTOM_SLUG_MAX_LENGTH}
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
             <span className="text-xs text-muted-foreground">toolhub.id.vn/</span>
             <input
               id="custom-slug"
               type="text"
               value={customSlug}
-              onChange={(e) => setCustomSlug(e.target.value.toLowerCase().replace(/[^a-z0-9-_]/g, ''))}
+              maxLength={CUSTOM_SLUG_MAX_LENGTH}
+              onChange={(e) => {
+                setCustomSlug(sanitizeSlugInput(e.target.value));
+                if (error) setError('');
+              }}
               placeholder="duoi-link-tuy-chon"
-              className="w-full max-w-xs rounded-lg border border-input bg-card px-3 py-1.5 text-xs text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
+              className="w-full max-w-xs rounded-lg border border-input bg-card px-3 py-1.5 text-xs font-mono text-foreground placeholder:text-muted-foreground focus:border-primary focus:outline-none focus:ring-1 focus:ring-primary"
             />
           </div>
+          {slugStatus.state === 'checking' && (
+            <p className="text-[11px] text-muted-foreground">
+              Đang kiểm tra tính khả dụng của slug...
+            </p>
+          )}
+          {slugStatus.state === 'available' && (
+            <p className="text-[11px] font-medium text-emerald-600 dark:text-emerald-400">
+              ✓ {slugStatus.message}
+            </p>
+          )}
+          {slugStatus.state === 'unavailable' && (
+            <p
+              role="alert"
+              className="text-[11px] font-medium text-destructive"
+            >
+              ✕ {slugStatus.message}
+            </p>
+          )}
         </div>
 
         {error && (
