@@ -1,15 +1,24 @@
 'use client';
 
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useSyncExternalStore } from 'react';
 import { useTheme } from '@/context/ThemeContext';
 import { useLanguage } from '@/context/LanguageContext';
 import { Theme } from '@/types/theme';
+
+const emptySubscribe = () => () => {};
 
 export function ThemeToggle({ className = '' }: { className?: string }) {
   const { theme, resolvedTheme, setTheme } = useTheme();
   const { t } = useLanguage();
   const [isOpen, setIsOpen] = useState(false);
   const dropdownRef = useRef<HTMLDivElement>(null);
+  const isHydrated = useSyncExternalStore(
+    emptySubscribe,
+    () => true,
+    () => false,
+  );
+  const displayTheme: Theme = isHydrated ? theme : 'system';
+  const displayResolvedTheme = isHydrated ? resolvedTheme : 'light';
 
   // Đóng dropdown khi click ra ngoài
   useEffect(() => {
@@ -93,7 +102,7 @@ export function ThemeToggle({ className = '' }: { className?: string }) {
         className="flex items-center gap-1.5 px-3 py-2 text-sm font-medium rounded-lg text-neutral-700 hover:text-neutral-900 bg-neutral-100/80 hover:bg-neutral-200/80 dark:text-neutral-300 dark:hover:text-white dark:bg-neutral-800/80 dark:hover:bg-neutral-700/80 border border-neutral-200 dark:border-neutral-700/60 shadow-xs transition-colors focus:outline-hidden focus:ring-2 focus:ring-indigo-500/50"
       >
         <span className="text-amber-500 dark:text-indigo-400">
-          {resolvedTheme === 'dark' ? (
+          {displayResolvedTheme === 'dark' ? (
             <svg className="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
               <path
                 strokeLinecap="round"
@@ -114,7 +123,7 @@ export function ThemeToggle({ className = '' }: { className?: string }) {
           )}
         </span>
         <span className="hidden sm:inline text-xs font-semibold uppercase tracking-wider">
-          {theme === 'system' ? t('theme.system') : resolvedTheme === 'dark' ? t('theme.dark') : t('theme.light')}
+          {displayTheme === 'system' ? t('theme.system') : displayResolvedTheme === 'dark' ? t('theme.dark') : t('theme.light')}
         </span>
         <svg
           className={`w-3.5 h-3.5 transition-transform duration-200 ${isOpen ? 'rotate-180' : ''}`}
